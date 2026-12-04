@@ -30,7 +30,7 @@ const ICE_SERVERS = {
 const NUM_LANES = 6;
 const CHUNK_SIZE = 64 * 1024; // 64 KB WebRTC safe chunk
 const OPFS_FLUSH_THRESHOLD = 2 * 1024 * 1024; // 2 MB batch flush for Android/mobile stability
-const HIGH_WATER_MARK = 4 * 1024 * 1024; // 4 MB per channel buffer limit
+const HIGH_WATER_MARK = 12 * 1024 * 1024; // 4 MB per channel buffer limit
 
 function formatBytes(bytes) {
   if (!bytes || bytes === 0) return '0 B';
@@ -237,7 +237,7 @@ export default function App() {
           for (let i = 0; i < NUM_LANES; i++) {
             const dc = pc.createDataChannel(`lane-${i}`, { ordered: true });
             dc.binaryType = 'arraybuffer';
-            dc.bufferedAmountLowThreshold = 512 * 1024;
+            dc.bufferedAmountLowThreshold = 2 * 1024 * 1024;
 
             dc.onopen = () => {
               openCount++;
