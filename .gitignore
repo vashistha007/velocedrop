@@ -1,0 +1,16 @@
+node_modules/
+frontend/node_modules/
+dist/
+frontend/dist/
+.env
+.env.local
+target/
+Filesharer/target/
+*.jar
+*.war
+*.class
+.idea/
+*.iml
+.vscode/
+.DS_Store
+Thumbs.db
