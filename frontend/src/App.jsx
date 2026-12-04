@@ -27,10 +27,10 @@ const ICE_SERVERS = {
   iceCandidatePoolSize: 10
 };
 
-const NUM_LANES = 12; // 12 parallel unordered UDP data lanes
-const CHUNK_SIZE = 256 * 1024; // 256 KB per chunk
+const NUM_LANES = 12; // 12 parallel lanes for high throughput
+const CHUNK_SIZE = 64 * 1024; // MUST stay 64 KB (WebRTC safe max message limit)
 const OPFS_FLUSH_THRESHOLD = 8 * 1024 * 1024; // 8 MB batch disk write
-const HIGH_WATER_MARK = 12 * 1024 * 1024; // 12 MB per lane buffer
+const HIGH_WATER_MARK = 16 * 1024 * 1024; // 16 MB per lane buffer
 
 function formatBytes(bytes) {
   if (!bytes || bytes === 0) return '0 B';
@@ -241,7 +241,7 @@ export default function App() {
           const pc = createPeerConnection(newRoomId, ws);
           const dataChannels = [];
           let totalOpened = 0;
-          const totalNeeded = NUM_LANES + 1; // 1 ordered control + 12 unordered data lanes
+          const totalNeeded = NUM_LANES + 1;
 
           const checkAllOpen = () => {
             totalOpened++;
@@ -261,7 +261,7 @@ export default function App() {
             }
           };
 
-          // Ordered control channel so META, ACCEPT, and DONE never arrive out of order
+          // Ordered control channel
           const ctrlDc = pc.createDataChannel('control', { ordered: true });
           ctrlDc.onopen = checkAllOpen;
           ctrlDc.onmessage = (ev) => {
@@ -280,9 +280,9 @@ export default function App() {
           };
           controlChannelRef.current = ctrlDc;
 
-          // 12 Unordered high-speed parallel data channels
+          // 12 Ordered parallel data channels (zero packet drop)
           for (let i = 0; i < NUM_LANES; i++) {
-            const dc = pc.createDataChannel(`lane-${i}`, { ordered: false });
+            const dc = pc.createDataChannel(`lane-${i}`, { ordered: true });
             dc.binaryType = 'arraybuffer';
             dc.bufferedAmountLowThreshold = 2 * 1024 * 1024;
             dc.onopen = checkAllOpen;
@@ -731,4 +731,4 @@ export default function App() {
       </div>
     </div>
   );
-}git add frontend/src/App.jsx
+}
