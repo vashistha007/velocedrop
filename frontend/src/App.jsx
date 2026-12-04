@@ -27,8 +27,8 @@ const ICE_SERVERS = {
   iceCandidatePoolSize: 10
 };
 
-const NUM_LANES = 12; // 6 se badha kar 12 parallel UDP streams
-const CHUNK_SIZE = 256 * 1024; // 64 KB se badha kar 256 KB (4x kam overhead)
+const NUM_LANES = 12; // 12 parallel unordered UDP data lanes
+const CHUNK_SIZE = 256 * 1024; // 256 KB per chunk
 const OPFS_FLUSH_THRESHOLD = 8 * 1024 * 1024; // 8 MB batch disk write
 const HIGH_WATER_MARK = 12 * 1024 * 1024; // 12 MB per lane buffer
 
@@ -57,7 +57,7 @@ export default function App() {
   const [roomId, setRoomId] = useState(initialRoom || '');
   const [selectedFile, setSelectedFile] = useState(null);
   const [incomingMeta, setIncomingMeta] = useState(null);
-  const [status, setStatus] = useState('idle'); // idle | waiting | connecting | metadata | transferring | completed | error
+  const [status, setStatus] = useState('idle');
   const [statusText, setStatusText] = useState('');
   const [progress, setProgress] = useState(0);
   const [speedMbps, setSpeedMbps] = useState('0.00');
@@ -67,6 +67,7 @@ export default function App() {
 
   const wsRef = useRef(null);
   const pcRef = useRef(null);
+  const controlChannelRef = useRef(null);
   const channelsRef = useRef([]);
   const heartbeatRef = useRef(null);
   const statsIntervalRef = useRef(null);
@@ -85,6 +86,8 @@ export default function App() {
   const useOpfsRef = useRef(false);
   const receivedChunksCountRef = useRef(0);
   const expectedTotalChunksRef = useRef(0);
+  const senderDoneRef = useRef(false);
+  const finalizedRef = useRef(false);
   const fileMetaRef = useRef(null);
   const linkConsumedRef = useRef(false);
 
@@ -100,6 +103,11 @@ export default function App() {
   function cleanupConnections() {
     if (heartbeatRef.current) clearInterval(heartbeatRef.current);
     if (statsIntervalRef.current) clearInterval(statsIntervalRef.current);
+    if (controlChannelRef.current) {
+      try {
+        controlChannelRef.current.close();
+      } catch (_) {}
+    }
     channelsRef.current.forEach((ch) => {
       try {
         ch.close();
@@ -186,7 +194,7 @@ export default function App() {
 
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
-        if (status !== 'completed') {
+        if (!finalizedRef.current) {
           setStatus('error');
           setStatusText('P2P connection interrupted across NAT/firewall. Try refreshing.');
         }
@@ -228,48 +236,59 @@ export default function App() {
           if (linkConsumedRef.current) return;
           linkConsumedRef.current = true;
           setStatus('connecting');
-          setStatusText('Peer found! Establishing 6-lane encrypted WebRTC tunnel...');
+          setStatusText(`Peer found! Establishing ${NUM_LANES}-lane encrypted WebRTC tunnel...`);
 
           const pc = createPeerConnection(newRoomId, ws);
-          const channels = [];
-          let openCount = 0;
+          const dataChannels = [];
+          let totalOpened = 0;
+          const totalNeeded = NUM_LANES + 1; // 1 ordered control + 12 unordered data lanes
 
+          const checkAllOpen = () => {
+            totalOpened++;
+            if (totalOpened === totalNeeded) {
+              const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+              controlChannelRef.current.send(
+                JSON.stringify({
+                  type: 'META',
+                  name: file.name,
+                  size: file.size,
+                  mime: file.type || 'application/octet-stream',
+                  totalChunks
+                })
+              );
+              setStatus('metadata');
+              setStatusText('Waiting for receiver to accept transfer...');
+            }
+          };
+
+          // Ordered control channel so META, ACCEPT, and DONE never arrive out of order
+          const ctrlDc = pc.createDataChannel('control', { ordered: true });
+          ctrlDc.onopen = checkAllOpen;
+          ctrlDc.onmessage = (ev) => {
+            if (typeof ev.data === 'string') {
+              const ctrl = JSON.parse(ev.data);
+              if (ctrl.type === 'ACCEPT') {
+                sendFileAcrossLanes(file, dataChannels);
+              } else if (ctrl.type === 'RECEIVED_ACK') {
+                finalizedRef.current = true;
+                if (statsIntervalRef.current) clearInterval(statsIntervalRef.current);
+                setProgress(100);
+                setStatus('completed');
+                setStatusText('Transfer complete! Link expired.');
+              }
+            }
+          };
+          controlChannelRef.current = ctrlDc;
+
+          // 12 Unordered high-speed parallel data channels
           for (let i = 0; i < NUM_LANES; i++) {
-            // const dc = pc.createDataChannel(`lane-${i}`, { ordered: true });
             const dc = pc.createDataChannel(`lane-${i}`, { ordered: false });
             dc.binaryType = 'arraybuffer';
             dc.bufferedAmountLowThreshold = 2 * 1024 * 1024;
-
-            dc.onopen = () => {
-              openCount++;
-              if (openCount === NUM_LANES) {
-                const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
-                channels[0].send(
-                  JSON.stringify({
-                    type: 'META',
-                    name: file.name,
-                    size: file.size,
-                    mime: file.type || 'application/octet-stream',
-                    totalChunks
-                  })
-                );
-                setStatus('metadata');
-                setStatusText('Waiting for receiver to accept transfer...');
-              }
-            };
-
-            dc.onmessage = (ev) => {
-              if (typeof ev.data === 'string') {
-                const ctrl = JSON.parse(ev.data);
-                if (ctrl.type === 'ACCEPT') {
-                  sendFileAcrossLanes(file, channels);
-                }
-              }
-            };
-
-            channels.push(dc);
+            dc.onopen = checkAllOpen;
+            dataChannels.push(dc);
           }
-          channelsRef.current = channels;
+          channelsRef.current = dataChannels;
 
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
@@ -290,7 +309,7 @@ export default function App() {
 
   async function sendFileAcrossLanes(file, channels) {
     setStatus('transferring');
-    setStatusText('Streaming directly P2P across 6 parallel lanes...');
+    setStatusText(`Streaming directly P2P across ${NUM_LANES} parallel lanes...`);
     bytesTransferredRef.current = 0;
     startSpeedTracker(file.size);
 
@@ -327,7 +346,7 @@ export default function App() {
 
     await Promise.all(channels.map((_, idx) => sendWorker(idx)));
 
-    // Wait for channel buffers to drain
+    // Wait for all 12 data channel buffers to drain completely
     await Promise.all(
       channels.map(
         (dc) =>
@@ -341,11 +360,8 @@ export default function App() {
       )
     );
 
-    channels[0].send(JSON.stringify({ type: 'DONE' }));
-    if (statsIntervalRef.current) clearInterval(statsIntervalRef.current);
-    setProgress(100);
-    setStatus('completed');
-    setStatusText('Transfer complete! Link expired.');
+    controlChannelRef.current.send(JSON.stringify({ type: 'DONE' }));
+    setStatusText('Waiting for receiver disk flush confirmation...');
   }
 
   // ================= RECEIVER FLOW =================
@@ -365,24 +381,35 @@ export default function App() {
           pc.ondatachannel = (event) => {
             const dc = event.channel;
             dc.binaryType = 'arraybuffer';
-            channelsRef.current.push(dc);
 
-            dc.onmessage = async (ev) => {
-              if (typeof ev.data === 'string') {
-                const ctrl = JSON.parse(ev.data);
-                if (ctrl.type === 'META') {
-                  fileMetaRef.current = ctrl;
-                  expectedTotalChunksRef.current = ctrl.totalChunks;
-                  setIncomingMeta(ctrl);
-                  setStatus('metadata');
-                  setStatusText('Ready to receive file directly to device storage');
-                } else if (ctrl.type === 'DONE') {
-                  await finalizeReceivedFile();
+            if (dc.label === 'control') {
+              controlChannelRef.current = dc;
+              dc.onmessage = async (ev) => {
+                if (typeof ev.data === 'string') {
+                  const ctrl = JSON.parse(ev.data);
+                  if (ctrl.type === 'META') {
+                    fileMetaRef.current = ctrl;
+                    expectedTotalChunksRef.current = ctrl.totalChunks;
+                    setIncomingMeta(ctrl);
+                    setStatus('metadata');
+                    setStatusText('Ready to receive file directly to device storage');
+                  } else if (ctrl.type === 'DONE') {
+                    senderDoneRef.current = true;
+                    await checkAndFinalize();
+                  }
                 }
-              } else {
-                handleIncomingChunk(ev.data);
-              }
-            };
+              };
+            } else {
+              channelsRef.current.push(dc);
+              dc.onmessage = async (ev) => {
+                if (ev.data instanceof ArrayBuffer) {
+                  handleIncomingChunk(ev.data);
+                  if (senderDoneRef.current) {
+                    await checkAndFinalize();
+                  }
+                }
+              };
+            }
           };
 
           await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
@@ -408,11 +435,13 @@ export default function App() {
 
     bytesTransferredRef.current = 0;
     receivedChunksCountRef.current = 0;
+    senderDoneRef.current = false;
+    finalizedRef.current = false;
     writeBufferRef.current = [];
     writeBufferBytesRef.current = 0;
     memoryChunksRef.current = new Array(meta.totalChunks);
 
-    // Initialize Origin Private File System (OPFS) for zero-RAM-crash streaming on Android/Desktop
+    // Initialize Origin Private File System (OPFS) for zero-RAM-crash streaming
     try {
       if (navigator.storage && navigator.storage.getDirectory) {
         const root = await navigator.storage.getDirectory();
@@ -434,12 +463,11 @@ export default function App() {
     }
 
     setStatus('transferring');
-    setStatusText('Receiving 6-lane direct P2P stream...');
+    setStatusText(`Receiving ${NUM_LANES}-lane direct P2P stream...`);
     startSpeedTracker(meta.size);
 
-    const ctrlChannel = channelsRef.current[0];
-    if (ctrlChannel && ctrlChannel.readyState === 'open') {
-      ctrlChannel.send(JSON.stringify({ type: 'ACCEPT' }));
+    if (controlChannelRef.current && controlChannelRef.current.readyState === 'open') {
+      controlChannelRef.current.send(JSON.stringify({ type: 'ACCEPT' }));
     }
   }
 
@@ -475,6 +503,13 @@ export default function App() {
     }
   }
 
+  async function checkAndFinalize() {
+    if (finalizedRef.current) return;
+    if (receivedChunksCountRef.current < expectedTotalChunksRef.current) return;
+    finalizedRef.current = true;
+    await finalizeReceivedFile();
+  }
+
   async function finalizeReceivedFile() {
     const meta = fileMetaRef.current;
     if (!meta) return;
@@ -504,6 +539,10 @@ export default function App() {
     } else {
       const blob = new Blob(memoryChunksRef.current, { type: meta.mime });
       blobUrl = URL.createObjectURL(blob);
+    }
+
+    if (controlChannelRef.current && controlChannelRef.current.readyState === 'open') {
+      controlChannelRef.current.send(JSON.stringify({ type: 'RECEIVED_ACK' }));
     }
 
     setDownloadReadyUrl(blobUrl);
@@ -538,7 +577,7 @@ export default function App() {
             </div>
             <div>
               <h1 className="text-xl font-bold tracking-tight text-white">VeloceDrop</h1>
-              <p className="text-xs text-slate-400">6-Lane Encrypted P2P File Transfer</p>
+              <p className="text-xs text-slate-400">{NUM_LANES}-Lane Encrypted P2P File Transfer</p>
             </div>
           </div>
           <span className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
@@ -651,7 +690,7 @@ export default function App() {
           <div className="space-y-2 bg-slate-950/70 border border-slate-800 rounded-xl p-4">
             <div className="flex justify-between text-xs font-medium">
               <span className="text-slate-300">{progress}%</span>
-              <span className="text-cyan-400 font-mono">{speedMbps} Mbps (6 Lanes)</span>
+              <span className="text-cyan-400 font-mono">{speedMbps} Mbps ({NUM_LANES} Lanes)</span>
             </div>
             <div className="w-full h-2.5 bg-slate-800 rounded-full overflow-hidden">
               <div
@@ -692,4 +731,4 @@ export default function App() {
       </div>
     </div>
   );
-}
+}git add frontend/src/App.jsx
